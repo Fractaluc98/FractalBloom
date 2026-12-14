@@ -32,6 +32,16 @@ juce::String bloomParamText (int p, float v)
         case pFreeze: case pLfo1Sync: case pLfo2Sync: return v > 0.5f ? "On" : "Off";
         case pLfo1Shape: case pLfo2Shape: return lfoShapeName (map::index (v, 5));
         case pLfo1Rate: case pLfo2Rate: return juce::String (map::lfoHz (v), 2) + " Hz";
+        case pEngine:   return map::morphogenEngine (v) ? "Morphogen" : "Harmonic";
+        case pPulse:    return map::pulseName (map::index (v, 7));
+        case pRing:     return timeText (map::ringMs (v) * 0.001f);
+        case pOnset:    return timeText (0.15f * v + 1.0f / 48000.0f);
+        case pGravity:  return juce::String (juce::roundToInt (v * 100.0f)) + "% down";
+        case pLife: case pBright: case pSpace: case pChaos:
+        {
+            const int x = juce::roundToInt ((v - 0.5f) * 200.0f);
+            return (x > 0 ? "+" : "") + juce::String (x) + "%";
+        }
         default:        return juce::String (juce::roundToInt (v * 100.0f)) + "%";
     }
 }
@@ -206,8 +216,108 @@ void FractalBloomProcessor::loadPreset (int index)
                 engine.modDepth[(size_t) juce::jlimit (0, 1, m.lfo)][(size_t) p].store (m.depth);
 
     currentPreset = index;
+    currentName = pr.name;
     syncBaseValues();
     engine.clearRequest = 1;     // every preset starts from a fresh field
+    presetDirty = false;
+}
+
+// ------------------------------------------------------------------ user presets
+juce::File FractalBloomProcessor::userPresetFolder()
+{
+    auto dir = juce::File::getSpecialLocation (juce::File::userDocumentsDirectory)
+                   .getChildFile ("Fractaluc").getChildFile ("FractalBloom").getChildFile ("Presets");
+    if (! dir.exists()) dir.createDirectory();
+    return dir;
+}
+
+juce::Array<juce::File> FractalBloomProcessor::getUserPresets() const
+{
+    auto files = userPresetFolder().findChildFiles (juce::File::findFiles, false, "*.fbpreset");
+    files.sort();
+    return files;
+}
+
+bool FractalBloomProcessor::saveUserPreset (const juce::File& file)
+{
+    juce::MemoryBlock mb;
+    getStateInformation (mb);
+    auto xml = getXmlFromBinary (mb.getData(), (int) mb.getSize());
+    if (xml == nullptr) return false;
+    auto target = file.withFileExtension ("fbpreset");
+    if (! xml->writeTo (target)) return false;
+    currentPreset = -1;
+    currentName = target.getFileNameWithoutExtension();
+    presetDirty = false;
+    return true;
+}
+
+bool FractalBloomProcessor::loadUserPreset (const juce::File& file)
+{
+    auto xml = juce::XmlDocument::parse (file);
+    if (xml == nullptr) return false;
+    juce::MemoryBlock mb;
+    copyXmlToBinary (*xml, mb);
+    setStateInformation (mb.getData(), (int) mb.getSize());
+    currentPreset = -1;
+    currentName = file.getFileNameWithoutExtension();
+    engine.clearRequest = 1;
+    presetDirty = false;
+    return true;
+}
+
+juce::String FractalBloomProcessor::getCurrentPresetName() const
+{
+    const auto& list = factoryPresets();
+    if (currentPreset >= 0 && currentPreset < (int) list.size()) return list[(size_t) currentPreset].name;
+    return currentName;
+}
+
+juce::String FractalBloomProcessor::getCurrentPresetCategory() const
+{
+    const auto& list = factoryPresets();
+    if (currentPreset >= 0 && currentPreset < (int) list.size()) return list[(size_t) currentPreset].category;
+    return currentName == "Random" ? "Dice" : "User";
+}
+
+// ------------------------------------------------------------------ dice
+void FractalBloomProcessor::randomise()
+{
+    auto& r = rng;
+    auto set = [this] (int p, float v)
+    {
+        auto* prm = params[(size_t) p];
+        prm->beginChangeGesture();
+        prm->setValueNotifyingHost (juce::jlimit (0.0f, 1.0f, v));
+        prm->endChangeGesture();
+    };
+    auto range = [&r] (float a, float b) { return a + (b - a) * r.nextFloat(); };
+
+    set (pMorph, r.nextFloat());          set (pGrowth, range (0.25f, 0.8f));
+    set (pSpeed, range (0.25f, 0.85f));    set (pDiffusion, range (0.2f, 0.8f));
+    set (pDrift, range (0.0f, 0.8f));      set (pGravity, range (0.0f, 0.6f));
+    set (pFade, range (0.3f, 0.7f));       set (pRing, range (0.2f, 0.9f));
+    set (pSpread, range (0.1f, 0.7f));     set (pTilt, range (0.25f, 0.65f));
+    set (pBuzz, r.nextFloat() < 0.6f ? 0.0f : range (0.1f, 0.4f));
+    set (pAttack, range (0.0f, 0.6f));     set (pDecay, range (0.3f, 0.7f));
+    set (pSustain, range (0.4f, 1.0f));    set (pRelease, range (0.3f, 0.8f));
+    set (pUnison, (float) r.nextInt (3) / 2.0f);
+    set (pDetune, range (0.1f, 0.45f));    set (pWidth, range (0.4f, 0.95f));
+    set (pNoise, range (0.0f, 0.25f));     set (pDrive, range (0.0f, 0.3f));
+    set (pReverb, range (0.1f, 0.55f));    set (pSize, range (0.4f, 0.9f));
+    set (pLfo1Rate, range (0.15f, 0.5f));  set (pLfo1Shape, (float) r.nextInt (3) / 4.0f); set (pLfo1Sync, 0.0f);
+    for (int m : { (int) pLife, (int) pBright, (int) pSpace, (int) pChaos }) set (m, 0.5f);
+
+    for (int l = 0; l < 2; ++l)
+        for (int p = 0; p < NumParams; ++p)
+            engine.modDepth[(size_t) l][(size_t) p].store (0.0f);
+    const int targets[] = { pMorph, pTilt, pGrowth, pDrift, pSpread };
+    engine.modDepth[0][(size_t) targets[r.nextInt (5)]].store (range (0.08f, 0.25f) * (r.nextBool() ? 1.0f : -1.0f));
+
+    currentPreset = -1;
+    currentName = "Random";
+    syncBaseValues();
+    engine.seedRequest = 1;
     presetDirty = false;
 }
 
@@ -226,6 +336,7 @@ void FractalBloomProcessor::getStateInformation (juce::MemoryBlock& destData)
     state.removeChild (state.getChildWithName ("MODS"), nullptr);
     state.appendChild (mods, nullptr);
     state.setProperty ("preset", currentPreset, nullptr);
+    state.setProperty ("presetName", currentName, nullptr);
     if (auto xml = state.createXml())
         copyXmlToBinary (*xml, destData);
 }
@@ -245,6 +356,7 @@ void FractalBloomProcessor::setStateInformation (const void* data, int sizeInByt
             engine.modDepth[(size_t) l][(size_t) p].store (mods.isValid() ? (float) mods.getProperty (key, 0.0f) : 0.0f);
         }
     currentPreset = (int) state.getProperty ("preset", 0);
+    currentName = state.getProperty ("presetName", "").toString();
     state.removeChild (mods, nullptr);
     apvts.replaceState (state);
     syncBaseValues();

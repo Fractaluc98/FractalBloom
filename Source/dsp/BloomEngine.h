@@ -13,6 +13,7 @@
 //  DRIVE -> PLATE -> MAIN -> safety soft-clip
 
 #include "GrayScottField.h"
+#include "MorphogenField.h"
 #include "InputAnalyser.h"
 #include "Params.h"
 #include "Plate.h"
@@ -122,6 +123,7 @@ public:
     std::array<std::atomic<float>, NumParams> modulated;                  // final normalised values
     std::atomic<float> outLevel { 0.0f }, inLevel { 0.0f };
     std::atomic<int> seedRequest { 0 }, clearRequest { 0 };
+    std::atomic<int> snapshotCount { MorphogenField::kActive };   // cells used in fieldSnapshot
 
     BloomEngine()
     {
@@ -142,6 +144,10 @@ public:
         for (auto& v : voices) { v.env.setSampleRate (sr); v.env.kill(); v.note = -1; }
         plate.prepare (sampleRate);
         field.reset();
+        mfield.prepare (sampleRate);
+        mfield.seedField();
+        mAmp.fill (0.0f); mCoef.fill (0.0f);
+        lastPulse = 0; pulseArmed = false; freePpq = 0.0; reseedHold = 0;
         memory.fill (0.0f);
         analyser.reset();
         stepAccum = 0.0;
@@ -162,7 +168,12 @@ public:
 
         // every note plants a seed into the field
         const float seedAmt = cur (pSeed);
-        if (seedAmt > 0.001f)
+        if (morphMode)
+        {
+            // Morphogen: a note acts like an input transient, delivered into h = 1..6 with ONSET timing
+            if (seedAmt > 0.001f) mfield.addTransient (seedAmt * (0.3f + 0.7f * velocity) * 0.8f);
+        }
+        else if (seedAmt > 0.001f)
         {
             const float pos = 0.03f + 0.28f * hashRand (++seedCounter * 2654435761u);
             field.seed (pos, 2.0f + 3.0f * seedAmt, (0.25f + 0.75f * velocity) * seedAmt);
@@ -201,14 +212,35 @@ public:
             }
 
             // --- audio input: follower + analyser (WRITE)
+            float xm = 0.0f, xa = 0.0f;
             if (inL != nullptr)
             {
-                const float xm = inR != nullptr ? 0.5f * (inL[s] + inR[s]) : inL[s];
+                const float xl = inL[s], xr = inR != nullptr ? inR[s] : xl;
+                xm = 0.5f * (xl + xr);
+                xa = 0.5f * (std::abs (xl) + std::abs (xr));
                 const float x = std::abs (xm);
                 inPeak = std::max (inPeak, x);
                 inEnvFast += (x > inEnvFast ? 0.05f : 0.002f) * (x - inEnvFast);
                 inEnvSlow += 0.0002f * (x - inEnvSlow);
-                if (analyser.push (xm)) pendingAnalysis = true;
+                if (! morphMode && analyser.push (xm)) pendingAnalysis = true;
+            }
+
+            // --- Morphogen: per-sample field scheduler + bounded-coefficient read-out
+            if (morphMode)
+            {
+                mfield.tick (xm, xa, inL != nullptr, frozenNow);
+                const auto& MV = mfield.getV();
+                float sq = 1.0e-6f;
+                for (int i = 0; i < MorphogenField::kActive; ++i)
+                {
+                    const float target = MV[(size_t) (i + 1)];
+                    float& a = mAmp[(size_t) i];
+                    a += (target - a) * (target >= a ? 0.006f : ringRel);
+                    sq += a * a;
+                }
+                const float inv = 0.5f / std::sqrt (sq);
+                for (int i = 0; i < MorphogenField::kActive; ++i)
+                    mCoef[(size_t) i] = mAmp[(size_t) i] < 1.0e-6f ? 0.0f : mAmp[(size_t) i] * inv * tiltGain[(size_t) i];
             }
 
             float l = 0.0f, r = 0.0f;
@@ -315,18 +347,19 @@ private:
             const float beta = e.buzzBeta;
             const float beta2 = 0.5f * beta * beta;
             const int bl = beta > 0.001f ? std::min (buzzLimit, P) : 0;
+            const bool mm = e.morphMode;
 
             float accL = 0.0f, accR = 0.0f;
             for (int u = 0; u < e.unisonCount; ++u)
             {
-                float fund = 0.0f, odd = 0.0f, even = 0.0f;
+                float fund = 0.0f, odd = 0.0f, even = 0.0f, pl = 0.0f, pr = 0.0f;
                 auto& c = cs[(size_t) u]; auto& s = sn[(size_t) u];
                 const auto& kc = rc[(size_t) u]; const auto& ks = rs[(size_t) u];
                 for (int i = 0; i < P; ++i)
                 {
                     const float a0 = ampsPrev[(size_t) i], a1 = ampsNow[(size_t) i];
                     if (a0 == 0.0f && a1 == 0.0f) continue;
-                    const float a = a0 + (a1 - a0) * t;
+                    const float a = mm ? e.mCoef[(size_t) i] * a1 : a0 + (a1 - a0) * t;
                     const float si = s[(size_t) i], ci = c[(size_t) i];
                     // BUZZ: series expansion of per-partial self-FM sin(p + b*sin p):
                     // adds 2nd and 3rd harmonic of every partial, DC-free
@@ -335,7 +368,8 @@ private:
                     const float out = y * a;
                     c[(size_t) i] = ci * kc[(size_t) i] - si * ks[(size_t) i];
                     s[(size_t) i] = ci * ks[(size_t) i] + si * kc[(size_t) i];
-                    if (i == 0) fund += out;
+                    if (mm) { pl += out * e.panL[(size_t) i]; pr += out * e.panR[(size_t) i]; }
+                    else if (i == 0) fund += out;
                     else if ((i & 1) == 0) odd += out;   // partials 3, 5, 7 ...
                     else even += out;                    // partials 2, 4, 6 ...
                 }
@@ -344,8 +378,8 @@ private:
                 const float gR = e.unisonGain * std::sqrt (0.5f * (1.0f + pu));
                 const float wA = std::sqrt (0.5f * (1.0f + e.width)), wB = std::sqrt (0.5f * (1.0f - e.width));
                 const float m = fund * 0.70710678f;
-                accL += gL * (m + odd * wA + even * wB);
-                accR += gR * (m + odd * wB + even * wA);
+                accL += gL * (m + odd * wA + even * wB + pl);
+                accR += gR * (m + odd * wB + even * wA + pr);
             }
 
             float nz = 0.0f;
@@ -427,13 +461,29 @@ private:
             lfoOut[(size_t) l].store (lfoVal[(size_t) l], std::memory_order_relaxed);
         }
 
+        // ---- macro offsets (the macros themselves can be modulated by the LFOs)
+        std::array<float, NumParams> macroOff {};
+        {
+            int mc = 0;
+            const MacroTarget* mt = macroTargets (mc);
+            for (int k = 0; k < mc; ++k)
+            {
+                const int m = mt[k].macro;
+                const float mv = std::clamp (baseNow[(size_t) m]
+                                             + lfoVal[0] * modDepth[0][(size_t) m].load (std::memory_order_relaxed)
+                                             + lfoVal[1] * modDepth[1][(size_t) m].load (std::memory_order_relaxed), 0.0f, 1.0f);
+                macroOff[(size_t) mt[k].param] += (mv - 0.5f) * 2.0f * mt[k].depth;
+            }
+        }
+
         // ---- modulated + smoothed parameter values
         for (int p = 0; p < NumParams; ++p)
         {
             float v = baseNow[(size_t) p];
             if (paramInfo (p).modulatable)
                 v += lfoVal[0] * modDepth[0][(size_t) p].load (std::memory_order_relaxed)
-                   + lfoVal[1] * modDepth[1][(size_t) p].load (std::memory_order_relaxed);
+                   + lfoVal[1] * modDepth[1][(size_t) p].load (std::memory_order_relaxed)
+                   + macroOff[(size_t) p];
             v = std::clamp (v, 0.0f, 1.0f);
             if (paramInfo (p).kind == Kind::Continuous && initialised)
                 v = value01[(size_t) p] + 0.35f * (v - value01[(size_t) p]);
@@ -442,32 +492,52 @@ private:
         }
         initialised = true;
 
-        // ---- spectrum layout (needed by input analysis and voices)
-        numPartials = map::partials (cur (pPartials));
+        const bool newMorph = map::morphogenEngine (cur (pEngine));
+        if (newMorph != morphMode) { memory.fill (0.0f); mAmp.fill (0.0f); }
+        morphMode = newMorph;
         octave = map::octave (cur (pOctave));
-        const float bondE = map::bondExponent (cur (pBond));
-        const float jit = map::bondJitter (cur (pBond));
-        for (int i = 0; i < kMaxPartials; ++i)
+        const bool audioMode = map::index (cur (pMode), 2) == 1;
+        const bool frozen = cur (pFreeze) > 0.5f;
+        frozenNow = frozen;
+        const float writeAmt = cur (pWrite);
+        const float memAmt = cur (pMemory);
+        const float memRate = map::memoryRate (memAmt);
+
+        // ---- spectrum layout (needed by input analysis and voices)
+        if (morphMode)
         {
-            float r = std::pow ((float) (i + 1), bondE);
-            if (i > 0 && jit > 0.0f) r *= 1.0f + jit * (bellJitter[(size_t) i]);
-            partialRatio[(size_t) i] = r;
+            numPartials = MorphogenField::kActive;                       // 47 harmonic indices
+            const float alpha = map::spreadAlpha (cur (pSpread));         // stretched 5-octave voice map
+            for (int i = 0; i < kMaxPartials; ++i)
+            {
+                const float t = (float) std::min (i, numPartials - 1) / (float) (numPartials - 1);
+                partialRatio[(size_t) i] = std::pow (2.0f, std::pow (t, alpha) * 5.0f);
+            }
+        }
+        else
+        {
+            numPartials = map::partials (cur (pPartials));
+            const float bondE = map::bondExponent (cur (pBond));
+            const float jit = map::bondJitter (cur (pBond));
+            for (int i = 0; i < kMaxPartials; ++i)
+            {
+                float r = std::pow ((float) (i + 1), bondE);
+                if (i > 0 && jit > 0.0f) r *= 1.0f + jit * (bellJitter[(size_t) i]);
+                partialRatio[(size_t) i] = r;
+            }
         }
 
-        // ---- field parameters
-        const float F = map::feed (cur (pMorph));
-        field.setFeedKill (F, map::kill (cur (pGrowth), F));
-        field.setDiffusion (map::diffusion (cur (pDiffusion)));
-        field.setDrift (cur (pDrift));
-        field.setGravity (map::gravity (cur (pGravity)));
-
-        if (clearRequest.exchange (0) != 0) { field.reset(); memory.fill (0.0f); }
+        if (clearRequest.exchange (0) != 0) { field.reset(); mfield.reset(); memory.fill (0.0f); mAmp.fill (0.0f); }
         if (seedRequest.exchange (0) != 0)
-            field.seed (0.04f + 0.5f * hashRand (++seedCounter * 747796405u), 3.0f, 0.9f);
+        {
+            if (morphMode) mfield.seedField();
+            else field.seed (0.04f + 0.5f * hashRand (++seedCounter * 747796405u), 3.0f, 0.9f);
+        }
 
         // ---- audio mode: a held voice on ROOT that opens with the input
-        const bool audioMode = map::index (cur (pMode), 2) == 1;
-        const bool inputPresent = inEnvFast > 0.0025f;
+        // the audio voice stays open while input comes in OR the field is still alive on its own
+        const bool fieldAlive = morphMode ? mfield.activity() > 0.5f : field.getActivity() > 0.01f;
+        const bool inputPresent = inEnvFast > 0.0025f || (audioGateHold > 0 && fieldAlive && ! frozen);
         if (audioMode)
         {
             Voice* av = nullptr;
@@ -488,82 +558,170 @@ private:
         else
             for (auto& v : voices) if (v.note == kAudioVoiceNote && v.env.active() && ! v.env.releasing()) v.env.noteOff();
 
-        // ---- WRITE: input spectrum on the harmonic axis inscribes field + memory
-        const float writeAmt = cur (pWrite);
-        if (pendingAnalysis)
+        const float baseHz = (audioMode ? noteToHz (map::rootNote (cur (pRoot))) : lastNoteHz) * std::pow (2.0f, (float) octave);
+
+        // ---- PULSE: tempo-synced excitation, the field blooms in the groove
         {
-            pendingAnalysis = false;
-            const float f0 = audioMode ? noteToHz (map::rootNote (cur (pRoot))) : lastNoteHz;
-            const float pitch = f0 * std::pow (2.0f, (float) octave);
-            if (writeAmt > 0.001f && analyser.sampleHarmonics (pitch, partialRatio.data(), numPartials, sr, inHarm))
+            const int pi = map::index (cur (pPulse), 7);
+            if (! hostPlaying) freePpq += (double) kBlock / (double) sr * hostBpm / 60.0;
+            if (pi > 0)
             {
-                // spread partial values onto field cells
-                const int cellsPer = kN / numPartials;
-                for (int i = 0; i < kN; ++i) cellIn[(size_t) i] = inHarm[(size_t) std::min (i / cellsPer, numPartials - 1)];
-                field.inject (cellIn, 0.035f * writeAmt);
-                for (int i = 0; i < kN; ++i)
-                    memory[(size_t) i] = std::min (1.0f, memory[(size_t) i] + 0.02f * writeAmt * cellIn[(size_t) i]);
+                const double beats = map::pulseBeats (pi);
+                const double pos = hostPlaying ? ppq : freePpq;
+                const long long k = (long long) std::floor (pos / beats + 1.0e-6);
+                if (k != lastPulse)
+                {
+                    if (pulseArmed)
+                    {
+                        const float amt = 0.2f + 0.6f * cur (pSeed);
+                        if (morphMode) mfield.addTransient (amt);
+                        else field.seed (0.03f + 0.35f * hashRand (++seedCounter * 3266489917u), 2.5f, amt);
+                    }
+                    lastPulse = k;
+                    pulseArmed = true;
+                }
             }
+            else pulseArmed = false;
         }
 
-        // ---- MEMORY: chemistry writes itself into the slow layer, which then
-        //      bends local growth (cells that were alive before grow back easier)
-        const float memAmt = cur (pMemory);
-        const float rate = map::memoryRate (memAmt);
-        const auto& V = field.getV();
-        float memMean = 0.0f;
-        for (int i = 0; i < kN; ++i)
+        if (morphMode)
         {
-            float& m = memory[(size_t) i];
-            m += rate * (std::min (1.0f, V[(size_t) i] * 2.5f) - m);
-            m *= 0.99998f;                                  // forgets over ~minutes
-            memMean += m;
-        }
-        memMean /= (float) kN;
-        for (int i = 0; i < kN; ++i) memBias[(size_t) i] = memory[(size_t) i] - memMean;
-        field.setBias (memBias, 0.25f + 0.9f * std::max (memAmt, writeAmt));
+            // ================= MORPHOGEN ENGINE =================
+            mfield.setTargets (MorphogenField::regimeCoeffs (cur (pMorph), cur (pGrowth), cur (pFade), cur (pDiffusion)));
+            mfield.setFlow (cur (pSpeed));
+            mfield.setGravity (-cur (pGravity));          // GRAVITY pulls the pattern towards low partials
+            mfield.setInject (writeAmt);
+            mfield.setAttack (cur (pOnset));
+            mfield.setDetectorBase (baseHz);
 
-        // sidechain onsets also plant seeds (percussive input makes the field bloom on hits)
-        if (writeAmt > 0.001f && inEnvFast > 0.02f && inEnvFast > inEnvSlow * 1.8f && onsetHold <= 0)
+            // memory layer + DRIFT as slow feed bias over the harmonic indices
+            const auto& MV = mfield.getV();
+            constexpr int NH = MorphogenField::kNH;
+            float memMean = 0.0f;
+            for (int h = 1; h < NH; ++h)
+            {
+                float& m = memory[(size_t) h];
+                m += memRate * (std::min (1.0f, MV[(size_t) h] * 1.6f) - m);
+                m *= 0.99998f;
+                memMean += m;
+            }
+            memMean /= (float) (NH - 1);
+            driftPhase += 2.0e-4f * (0.2f + cur (pDrift));
+            if (driftPhase > 1.0f) driftPhase -= 1.0f;
+            const float dAmt = 0.5f * cur (pDrift);
+            const float mStr = 0.25f + 0.9f * std::max (memAmt, writeAmt);
+            for (int h = 0; h < NH; ++h)
+            {
+                const float x = (float) h / (float) NH;
+                mBias[(size_t) h] = mStr * (memory[(size_t) h] - memMean)
+                                  + dAmt * (0.65f * std::sin (6.2831853f * (x * 1.5f + driftPhase))
+                                          + 0.35f * std::sin (6.2831853f * (x * 3.7f - driftPhase * 0.66f)));
+            }
+            mfield.setBias (mBias, 1.0f);
+
+            // auto-reseed while notes are held and the field has died out
+            if (! frozen && anyVoiceActive() && mfield.activity() < 0.25f && reseedHold <= 0)
+            {
+                mfield.plant (2 + (int) (hashRand (++seedCounter * 2654435761u) * 7.0f), 0.35f);
+                reseedHold = (int) (0.3f * sr / (float) kBlock);
+            }
+            if (reseedHold > 0) --reseedHold;
+
+            // read-out settings (per-sample smoothing happens in render)
+            ringRel = 1.0f - std::exp (-1.0f / (0.001f * map::ringMs (cur (pRing)) * sr));
+            const float tiltK = (cur (pTilt) - 0.5f) * 2.4f;               // -1.2 .. +1.2
+            float wsum = 0.0f, csum = 0.0f, maxA = 1.0e-9f;
+            for (int i = 0; i < numPartials; ++i) maxA = std::max (maxA, mAmp[(size_t) i]);
+            for (int i = 0; i < numPartials; ++i)
+            {
+                tiltGain[(size_t) i] = std::pow (partialRatio[(size_t) i], tiltK * 0.5f);
+                // active flag for the voices: partials below -60 dB of the loudest one are skipped
+                partialAmp[(size_t) i] = mAmp[(size_t) i] > 1.0e-3f * maxA ? 1.0f : 0.0f;
+                wsum += mAmp[(size_t) i]; csum += mAmp[(size_t) i] * partialRatio[(size_t) i];
+                const float pn = std::clamp (1.27f * cur (pWidth) * std::sin (1.9f * (float) (i + 1)), -0.95f, 0.95f);
+                panL[(size_t) i] = std::sqrt (0.5f * (1.0f - pn));
+                panR[(size_t) i] = std::sqrt (0.5f * (1.0f + pn));
+            }
+            for (int i = numPartials; i < kMaxPartials; ++i) partialAmp[(size_t) i] = 0.0f;
+            centroid = wsum > 1.0e-6f ? std::clamp (csum / wsum, 1.0f, 32.0f) : 2.0f;
+            normGain = 0.85f;
+        }
+        else
         {
-            field.seed (0.03f + 0.45f * hashRand (++seedCounter * 2246822519u), 2.5f, 0.7f * writeAmt);
-            onsetHold = (int) (0.08f * sr / (float) kBlock);
-        }
-        if (onsetHold > 0) --onsetHold;
+            // ================= HARMONIC ENGINE (v0.1) =================
+            const float F = map::feed (cur (pMorph));
+            field.setFeedKill (F, map::kill (cur (pGrowth), F));
+            field.setDiffusion (map::diffusion (cur (pDiffusion)));
+            field.setDrift (cur (pDrift));
+            field.setGravity (map::gravity (cur (pGravity)));
 
-        // ---- run the chemistry
-        if (cur (pFreeze) <= 0.5f)
-        {
-            stepAccum += (double) map::speedStepsPerSec (cur (pSpeed)) * (double) kBlock / (double) sr;
-            const int steps = (int) stepAccum;
-            stepAccum -= steps;
-            if (steps > 0) field.step (std::min (steps, 64));
-            if (anyVoiceActive()) field.autoReseed();
-        }
+            // WRITE: input spectrum on the harmonic axis inscribes field + memory
+            if (pendingAnalysis)
+            {
+                pendingAnalysis = false;
+                if (writeAmt > 0.001f && analyser.sampleHarmonics (baseHz, partialRatio.data(), numPartials, sr, inHarm))
+                {
+                    const int cellsPer = kN / numPartials;
+                    for (int i = 0; i < kN; ++i) cellIn[(size_t) i] = inHarm[(size_t) std::min (i / cellsPer, numPartials - 1)];
+                    field.inject (cellIn, 0.035f * writeAmt);
+                    for (int i = 0; i < kN; ++i)
+                        memory[(size_t) i] = std::min (1.0f, memory[(size_t) i] + 0.02f * writeAmt * cellIn[(size_t) i]);
+                }
+            }
 
-        // ---- spectrum from field
-        const float tiltE = map::tiltExponent (cur (pTilt));
-        const int P = numPartials;
-        const int cellsPer = kN / P;
-        float power = 0.0f, wsum = 0.0f, csum = 0.0f;
-        for (int i = 0; i < P; ++i)
-        {
-            float a = 0.0f;
-            for (int c = 0; c < cellsPer; ++c) a += V[(size_t) (i * cellsPer + c)];
-            a /= (float) cellsPer;
-            a = std::max (0.0f, a - 0.02f);                                 // remove the floor
-            a = a * a * (3.0f - 2.0f * std::min (1.0f, a * 2.0f));         // emphasise grown spots
-            a *= std::pow ((float) (i + 1), -tiltE);
-            partialAmp[(size_t) i] = a;
-            power += a * a;
-            wsum += a; csum += a * (float) (i + 1);
-        }
-        partialAmp[0] += 0.06f;                    // body anchor: every note keeps its fundamental
-        power += 0.0036f;
-        centroid = wsum > 1.0e-6f ? std::clamp (csum / wsum, 1.0f, 40.0f) : 2.0f;
+            // MEMORY: chemistry writes itself into the slow layer, which bends local growth
+            const auto& V = field.getV();
+            float memMean = 0.0f;
+            for (int i = 0; i < kN; ++i)
+            {
+                float& m = memory[(size_t) i];
+                m += memRate * (std::min (1.0f, V[(size_t) i] * 2.5f) - m);
+                m *= 0.99998f;
+                memMean += m;
+            }
+            memMean /= (float) kN;
+            for (int i = 0; i < kN; ++i) memBias[(size_t) i] = memory[(size_t) i] - memMean;
+            field.setBias (memBias, 0.25f + 0.9f * std::max (memAmt, writeAmt));
 
-        const float targetNorm = 0.30f / std::sqrt (power + 0.004f);
-        normGain += 0.05f * (targetNorm - normGain);
+            if (writeAmt > 0.001f && inEnvFast > 0.02f && inEnvFast > inEnvSlow * 1.8f && onsetHold <= 0)
+            {
+                field.seed (0.03f + 0.45f * hashRand (++seedCounter * 2246822519u), 2.5f, 0.7f * writeAmt);
+                onsetHold = (int) (0.08f * sr / (float) kBlock);
+            }
+            if (onsetHold > 0) --onsetHold;
+
+            if (! frozen)
+            {
+                stepAccum += (double) map::speedStepsPerSec (cur (pSpeed)) * (double) kBlock / (double) sr;
+                const int steps = (int) stepAccum;
+                stepAccum -= steps;
+                if (steps > 0) field.step (std::min (steps, 64));
+                if (anyVoiceActive()) field.autoReseed();
+            }
+
+            const float tiltE = map::tiltExponent (cur (pTilt));
+            const int P = numPartials;
+            const int cellsPer = kN / P;
+            float power = 0.0f, wsum = 0.0f, csum = 0.0f;
+            for (int i = 0; i < P; ++i)
+            {
+                float a = 0.0f;
+                for (int c = 0; c < cellsPer; ++c) a += V[(size_t) (i * cellsPer + c)];
+                a /= (float) cellsPer;
+                a = std::max (0.0f, a - 0.02f);
+                a = a * a * (3.0f - 2.0f * std::min (1.0f, a * 2.0f));
+                a *= std::pow ((float) (i + 1), -tiltE);
+                partialAmp[(size_t) i] = a;
+                power += a * a;
+                wsum += a; csum += a * (float) (i + 1);
+            }
+            for (int i = P; i < kMaxPartials; ++i) partialAmp[(size_t) i] = 0.0f;
+            partialAmp[0] += 0.06f;
+            power += 0.0036f;
+            centroid = wsum > 1.0e-6f ? std::clamp (csum / wsum, 1.0f, 40.0f) : 2.0f;
+            const float targetNorm = 0.30f / std::sqrt (power + 0.004f);
+            normGain += 0.05f * (targetNorm - normGain);
+        }
 
         // ---- voices / unison / mix
         buzzBeta = map::buzz (cur (pBuzz));
@@ -576,7 +734,6 @@ private:
         unisonGain = 1.0f / std::sqrt ((float) unisonCount);
         width = cur (pWidth);
         noiseAmt = cur (pNoise);
-        // buzz adds energy -> compensate a little
         voiceGain = normGain / (1.0f + 0.35f * buzzBeta);
 
         for (auto& v : voices)
@@ -592,10 +749,27 @@ private:
         plate.setSize (cur (pSize));
         masterGain = map::masterGain (cur (pMaster));
 
-        for (int i = 0; i < kN; ++i)
+        // ---- UI snapshots
+        if (morphMode)
         {
-            fieldSnapshot[(size_t) i].store (V[(size_t) i], std::memory_order_relaxed);
-            memorySnapshot[(size_t) i].store (memory[(size_t) i], std::memory_order_relaxed);
+            const auto& MV = mfield.getV();
+            const int n = MorphogenField::kActive;
+            snapshotCount.store (n, std::memory_order_relaxed);
+            for (int i = 0; i < kN; ++i)
+            {
+                fieldSnapshot[(size_t) i].store (i < n ? MV[(size_t) (i + 1)] : 0.0f, std::memory_order_relaxed);
+                memorySnapshot[(size_t) i].store (i < n ? memory[(size_t) (i + 1)] : 0.0f, std::memory_order_relaxed);
+            }
+        }
+        else
+        {
+            const auto& V = field.getV();
+            snapshotCount.store (kN, std::memory_order_relaxed);
+            for (int i = 0; i < kN; ++i)
+            {
+                fieldSnapshot[(size_t) i].store (V[(size_t) i], std::memory_order_relaxed);
+                memorySnapshot[(size_t) i].store (memory[(size_t) i], std::memory_order_relaxed);
+            }
         }
     }
 
@@ -631,6 +805,15 @@ private:
     // state
     float sr = 48000.0f;
     GrayScottField field;
+    MorphogenField mfield;
+    bool morphMode = true, frozenNow = false;
+    std::array<float, MorphogenField::kNH> mAmp {}, mCoef {}, mBias {};
+    std::array<float, kMaxPartials> tiltGain {}, panL {}, panR {};
+    float ringRel = 0.001f, driftPhase = 0.0f;
+    int reseedHold = 0;
+    double freePpq = 0.0;
+    long long lastPulse = 0;
+    bool pulseArmed = false;
     InputAnalyser analyser;
     Plate plate;
     std::array<Voice, kVoices> voices;

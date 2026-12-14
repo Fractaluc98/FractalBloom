@@ -57,8 +57,15 @@ public:
 
     void paint (juce::Graphics& g) override
     {
+        if (! isEnabled()) g.beginTransparencyLayer (0.35f);
+        paintKnob (g);
+        if (! isEnabled()) g.endTransparencyLayer();
+    }
+
+    void paintKnob (juce::Graphics& g)
+    {
         const auto area = getLocalBounds().toFloat();
-        const float labelH = 14.0f;
+        const float labelH = big ? 17.0f : 14.0f;
         const float d = juce::jmin (area.getWidth(), area.getHeight() - labelH) - 6.0f;
         const juce::Rectangle<float> kb (area.getCentreX() - d * 0.5f, 3.0f, d, d);
         const float cx = kb.getCentreX(), cy = kb.getCentreY(), r = d * 0.5f;
@@ -99,9 +106,9 @@ public:
                 g.strokePath (m, juce::PathStrokeType (2.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
             }
             // live position
-            if (proc.getModDepth (0, index) != 0.0f || proc.getModDepth (1, index) != 0.0f)
+            const float live = proc.engine.modulated[(size_t) index].load();
+            if (proc.getModDepth (0, index) != 0.0f || proc.getModDepth (1, index) != 0.0f || std::abs (live - v) > 0.002f)
             {
-                const float live = proc.engine.modulated[(size_t) index].load();
                 const float la = angle (live) - juce::MathConstants<float>::halfPi;
                 g.setColour (juce::Colours::white);
                 g.fillEllipse (cx + (r - 3.0f) * std::cos (la) - 2.5f, cy + (r - 3.0f) * std::sin (la) - 2.5f, 5.0f, 5.0f);
@@ -116,7 +123,7 @@ public:
 
         // label / value
         const bool showVal = dragging || showValue;
-        g.setFont (font (11.0f, dragging));
+        g.setFont (font (big ? 13.0f : 11.0f, true));
         g.setColour (dragging ? col::amber : (dropHover ? col::lfo (dropHoverLfo) : col::text.withAlpha (0.85f)));
         auto textArea = juce::Rectangle<float> (0.0f, area.getBottom() - labelH, area.getWidth(), labelH).toNearestInt();
         g.drawFittedText (showVal ? valueText() : name, textArea, juce::Justification::centred, 1);
@@ -201,6 +208,7 @@ public:
     }
 
     int getParamIndex() const { return index; }
+    void setBig (bool b) { big = b; repaint(); }
 
 private:
     static int lfoFrom (const SourceDetails& d)
@@ -256,7 +264,7 @@ private:
     juce::String name;
     bool showValue;
     juce::ParameterAttachment attachment;
-    bool dragging = false, altDrag = false, dropHover = false;
+    bool dragging = false, altDrag = false, dropHover = false, big = false;
     int dropHoverLfo = 0, lastLfo = -1;
     float lastY = 0.0f;
 };
@@ -396,14 +404,16 @@ public:
         scroll (waterfall);
         scroll (memImg);
         const int x = kCols - 1;
-        const int N = bloom::BloomEngine::kN;
-        for (int i = 0; i < N; ++i)
+        const int N = bloom::BloomEngine::kN;                       // image rows
+        const int cells = juce::jlimit (1, N, proc.engine.snapshotCount.load (std::memory_order_relaxed));
+        for (int row = 0; row < N; ++row)
         {
+            const int i = juce::jmin (cells - 1, row * cells / N);    // stretch the used cells over all rows
             const float v = proc.engine.fieldSnapshot[(size_t) i].load (std::memory_order_relaxed);
             const float m = proc.engine.memorySnapshot[(size_t) i].load (std::memory_order_relaxed);
-            profile[(size_t) i] = v;
-            waterfall.setPixelAt (x, N - 1 - i, fieldColour (v));
-            memImg.setPixelAt (x, N - 1 - i, col::bg.interpolatedWith (col::memory, juce::jlimit (0.0f, 1.0f, m * 1.3f)));
+            profile[(size_t) row] = v;
+            waterfall.setPixelAt (x, N - 1 - row, fieldColour (v));
+            memImg.setPixelAt (x, N - 1 - row, col::bg.interpolatedWith (col::memory, juce::jlimit (0.0f, 1.0f, m * 1.3f)));
         }
         repaint();
     }
@@ -496,10 +506,12 @@ public:
         g.fillRoundedRectangle (b, 6.0f);
 
         // region bands for MORPH
-        const char* names[] = { "PULSE", "WAVES", "SPOTS", "CORAL", "MAZE" };
-        for (int i = 0; i < 5; ++i)
+        const char* names[] = { "WAVES", "SPOTS", "CORAL", "AMORPH", "FROZEN", "LIFE" };
+        for (int i = 0; i < 6; ++i)
         {
-            auto band = juce::Rectangle<float> (b.getX() + b.getWidth() * (float) i / 5.0f, b.getY(), b.getWidth() / 5.0f, b.getHeight());
+            // band i is centred on the position where regime i is reached exactly
+            const float c = (float) i / 5.0f, w = b.getWidth() / 5.0f;
+            auto band = juce::Rectangle<float> (b.getX() + b.getWidth() * c - w * 0.5f, b.getY(), w, b.getHeight()).getIntersection (b);
             g.setColour (col::bloom.withAlpha (0.02f + 0.025f * (float) (i % 2)));
             g.fillRect (band);
             g.setColour (col::dim.withAlpha (0.8f));
@@ -508,9 +520,9 @@ public:
         }
         // grid
         g.setColour (col::panelEdge);
-        for (int i = 1; i < 5; ++i)
+        for (int i = 0; i < 5; ++i)
         {
-            const float x = b.getX() + b.getWidth() * (float) i / 5.0f;
+            const float x = b.getX() + b.getWidth() * ((float) i + 0.5f) / 5.0f;
             g.drawVerticalLine ((int) x, b.getY(), b.getBottom());
         }
         for (int i = 1; i < 4; ++i)

@@ -6,7 +6,12 @@ A Gray–Scott reaction-diffusion field lives on the harmonic axis: cell *i* of 
 Notes (or incoming audio) plant seeds, the chemistry grows, wanders and decays, so the sound keeps evolving while you hold a note.
 A slow **memory layer** remembers where the field was alive and where the input wrote into it, and bends future growth towards those places.
 
-Inspired by the idea of Psykovsky's *AfterMorph*. Own code, own design, no third-party code.
+Since v0.2 the default **Morphogen** engine is built on the open *Spectral Morphogenesis* reference core by
+Vasily Psykovsky (MIT License, see `THIRD_PARTY_NOTICES.md`): 47 harmonic indices, a stretched 5-octave voice map
+(SPREAD), per-partial release (RING), regime table (Waves, Spots, Coral, Amorphous, Frozen, Life), per-sample field
+scheduler (SPEED = 2–24 updates/ms), transient deposition (ONSET) and harmonic-selective input detectors.
+FractalBloom adds MIDI play with 8 voices, the memory layer, drift, LFOs, macros, tempo pulse, presets and its own UI.
+The v0.1 engine is still available as **Harmonic**.
 
 ## Signal flow
 
@@ -21,6 +26,13 @@ MIDI / audio input ──WRITE──► memory layer ◄──MEMORY── chemi
   DRIVE ► PLATE (REVERB, SIZE) ► MAIN
 ```
 
+## Simple view
+
+**LIFE**, **BRIGHT**, **SPACE**, **CHAOS** – four macros that move several detail controls at once (centre = neutral).
+**Engine** – Morphogen (default) or Harmonic. **Pulse** – re-excites the field on 1/16 … 2 bars, in time with the host.
+**DICE** – random sound within musical limits. **DETAILS** – shows every control.
+Presets: 70 factory presets, plus *Save Preset…* / *User* (stored in `Documents/Fractaluc/FractalBloom/Presets`).
+
 ## Controls
 
 | Section | Control | What it does |
@@ -33,6 +45,10 @@ MIDI / audio input ──WRITE──► memory layer ◄──MEMORY── chemi
 | Field | Gravity | the pattern slowly sinks towards low partials |
 | Field | Seed | how strongly every note plants a seed |
 | Field | Freeze | stops the chemistry, the current spectrum stays |
+| Field | Fade | (Morphogen) decay rate of the reaction |
+| Field | Onset | (Morphogen) how quickly notes and input hits are delivered into the field |
+| Tone | Spread | (Morphogen) curve of the 5-octave voice map |
+| Tone | Ring | (Morphogen) release of each partial, 8 ms … 1.5 s |
 | Memory | Write | how strongly the audio input writes into field and memory |
 | Memory | Memory | how strongly the chemistry writes itself into the memory |
 | Memory | Mode | **MIDI**: play notes. **Audio**: a voice on *Root* opens whenever audio comes in |

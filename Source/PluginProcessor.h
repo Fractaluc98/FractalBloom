@@ -45,6 +45,14 @@ public:
     void setModDepth (int lfo, int p, float depth);
     void loadPreset (int index);
     bool isPresetDirty() const { return presetDirty.load(); }
+    juce::String getCurrentPresetName() const;
+    juce::String getCurrentPresetCategory() const;
+
+    static juce::File userPresetFolder();
+    juce::Array<juce::File> getUserPresets() const;
+    bool saveUserPreset (const juce::File& file);
+    bool loadUserPreset (const juce::File& file);
+    void randomise();
     void markDirty() { presetDirty = true; }
 
 private:
@@ -54,6 +62,8 @@ private:
     std::array<juce::RangedAudioParameter*, bloom::NumParams> params {};
     juce::AudioBuffer<float> inputCopy, monoScratch;
     int currentPreset = 0;
+    juce::String currentName { "Init" };
+    juce::Random rng;
     std::atomic<bool> presetDirty { false };
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (FractalBloomProcessor)

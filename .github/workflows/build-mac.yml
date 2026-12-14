@@ -1,0 +1,85 @@
+name: Build macOS
+
+# macOS builds run only when started by hand (Actions -> Build macOS -> Run workflow)
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS
+            os: macos-latest
+            configure: -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64"
+          # second macOS runner type (Intel host, still builds a universal binary);
+          # arm64 runners are often stuck in the queue
+          - name: macOS-Intel
+            os: macos-15-intel
+            configure: -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache JUCE download
+        uses: actions/cache@v4
+        with:
+          path: build/_deps
+          key: juce-8.0.4-${{ matrix.name }}
+
+      - name: Configure
+        shell: bash
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release ${{ matrix.configure }}
+
+      - name: Build
+        shell: bash
+        run: cmake --build build --config Release --parallel 4
+
+      - name: Validate with pluginval (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          curl -sSL -o pluginval.zip https://github.com/Tracktion/pluginval/releases/download/v1.0.4/pluginval_macOS.zip
+          unzip -q pluginval.zip
+          ./pluginval.app/Contents/MacOS/pluginval --strictness-level 5 --validate-in-process --timeout-ms 600000 \
+            --validate "build/FractalBloom_artefacts/Release/VST3/FractalBloom.vst3"
+
+      - name: Validate with pluginval (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Invoke-WebRequest https://github.com/Tracktion/pluginval/releases/download/v1.0.4/pluginval_Windows.zip -OutFile pluginval.zip
+          Expand-Archive pluginval.zip -DestinationPath pluginval
+          # pluginval is a GUI-subsystem exe: wait for it explicitly and check its real exit code
+          $p = Start-Process -FilePath .\pluginval\pluginval.exe -Wait -PassThru -NoNewWindow -ArgumentList @(
+            '--strictness-level', '5', '--validate-in-process', '--timeout-ms', '600000',
+            '--validate', 'build\FractalBloom_artefacts\Release\VST3\FractalBloom.vst3')
+          Write-Host "pluginval exit code: $($p.ExitCode)"
+          if ($p.ExitCode -ne 0) { exit 1 }
+
+      - name: Package (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp -R build/FractalBloom_artefacts/Release/VST3/FractalBloom.vst3 dist/
+          cp -R build/FractalBloom_artefacts/Release/AU/FractalBloom.component dist/
+          codesign --force --deep -s - dist/FractalBloom.vst3
+          codesign --force --deep -s - dist/FractalBloom.component
+          cd dist && ditto -c -k --keepParent FractalBloom.vst3 ../FractalBloom-mac-vst3.zip \
+                  && ditto -c -k --keepParent FractalBloom.component ../FractalBloom-mac-au.zip
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Compress-Archive -Path build\FractalBloom_artefacts\Release\VST3\FractalBloom.vst3 -DestinationPath FractalBloom-windows-vst3.zip
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: FractalBloom-${{ matrix.name }}
+          path: FractalBloom-*.zip
+          if-no-files-found: error
